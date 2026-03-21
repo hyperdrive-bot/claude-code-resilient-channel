@@ -1,11 +1,24 @@
 {
-  "name": "resilient-channel",
+  "name": "@anthropic-tools/resilient-channel",
   "version": "0.1.0",
-  "private": true,
+  "description": "Transport-agnostic self-healing MCP channel middleware for Claude Code",
   "type": "module",
-  "scripts": {
-    "start": "bun run src/server.ts"
+  "bin": {
+    "resilient-webhook": "./src/server.ts",
+    "resilient-telegram": "./src/server-telegram.ts",
+    "resilient-slack": "./src/server-slack.ts"
   },
+  "scripts": {
+    "start:webhook": "bun run src/server.ts",
+    "start:telegram": "bun run src/server-telegram.ts",
+    "start:slack": "bun run src/server-slack.ts"
+  },
+  "keywords": ["claude-code", "mcp", "channels", "telegram", "slack", "self-healing"],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/hyperdrive-bot/claude-code-resilient-channel"
+  },
+  "license": "MIT",
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.2",
     "@slack/bolt": "^4.6.0",

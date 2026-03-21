@@ -17,17 +17,80 @@ Inspired by [NVIDIA NemoClaw](https://github.com/NVIDIA/NemoClaw)'s state persis
 
 ## Quick Start
 
+### 1. Add to your `.mcp.json`
+
+Pick a transport and add it to your project or user-level `.mcp.json`:
+
+**Webhook** (simplest — test with curl):
+```json
+{
+  "mcpServers": {
+    "resilient-webhook": {
+      "command": "bunx",
+      "args": ["github:hyperdrive-bot/claude-code-resilient-channel/src/server.ts"]
+    }
+  }
+}
+```
+
+**Telegram:**
+```json
+{
+  "mcpServers": {
+    "resilient-telegram": {
+      "command": "bunx",
+      "args": ["github:hyperdrive-bot/claude-code-resilient-channel/src/server-telegram.ts"]
+    }
+  }
+}
+```
+
+**Slack:**
+```json
+{
+  "mcpServers": {
+    "resilient-slack": {
+      "command": "bunx",
+      "args": ["github:hyperdrive-bot/claude-code-resilient-channel/src/server-slack.ts"]
+    }
+  }
+}
+```
+
+Or clone locally:
 ```bash
-# Install
-git clone https://gitlab.com/dev_squad/repo/claude-code/resilient-channel.git
-cd resilient-channel
+git clone https://github.com/hyperdrive-bot/claude-code-resilient-channel.git
+cd claude-code-resilient-channel
 bun install
+```
 
-# Webhook (simplest — one-way, test with curl)
+Then use absolute paths in `.mcp.json`:
+```json
+{
+  "mcpServers": {
+    "resilient-telegram": {
+      "command": "bun",
+      "args": ["/path/to/claude-code-resilient-channel/src/server-telegram.ts"]
+    }
+  }
+}
+```
+
+### 2. Launch Claude Code
+
+```bash
+# Set env vars for your transport, then:
 claude --dangerously-load-development-channels server:resilient-webhook
+```
 
-# In another terminal:
+### 3. Send a message
+
+```bash
+# Webhook
 curl -X POST localhost:8788 -d "build failed on main"
+
+# Telegram — DM your bot
+# Slack — DM @your-bot or @mention it in a channel
 ```
 
 ## Transports
