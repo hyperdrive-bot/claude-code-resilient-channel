@@ -1,6 +1,6 @@
 {
   "name": "@hyperdrive.bot/resilient-channel",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Transport-agnostic self-healing MCP channel middleware for Claude Code",
   "type": "module",
   "bin": {
