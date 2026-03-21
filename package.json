@@ -1,0 +1,14 @@
+{
+  "name": "resilient-channel",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "bun run src/server.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.2",
+    "@slack/bolt": "^4.6.0",
+    "node-telegram-bot-api": "^0.67.0"
+  }
+}

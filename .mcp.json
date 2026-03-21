@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "resilient-webhook": {
+      "command": "bun",
+      "args": ["./src/server.ts"]
+    },
+    "resilient-telegram": {
+      "command": "bun",
+      "args": ["./src/server-telegram.ts"]
+    }
+  }
+}
