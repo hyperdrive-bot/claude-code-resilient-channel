@@ -13,28 +13,33 @@ e2e:
   stage: test
   image: oven/bun:latest
   script:
-    - echo "=== Installing dependencies ==="
     - bun install --frozen-lockfile || bun install
-    - echo "=== Starting webhook server ==="
     - bun run src/server.ts &
     - sleep 3
-    - echo "=== Sending test webhooks ==="
-    - "curl -sf -X POST http://127.0.0.1:8788 -d 'e2e test 1: build failed'"
-    - "curl -sf -X POST http://127.0.0.1:8788 -H 'x-chat-id: ci' -d 'e2e test 2: deploy succeeded'"
-    - "curl -sf -X POST http://127.0.0.1:8788 -d 'e2e test 3: tests passed'"
-    - sleep 2
-    - echo "=== Verifying state ==="
     - |
-      PENDING=$(cat ~/.claude/channels/resilient-webhook/state.json | python3 -c "
-      import sys, json
-      s = json.load(sys.stdin)
-      print(len(s['pendingEvents']))
-      ")
-      echo "Pending events: $PENDING"
-      if [ "$PENDING" != "3" ]; then
-        echo "FAIL: Expected 3 pending events, got $PENDING"
-        cat ~/.claude/channels/resilient-webhook/state.json
-        exit 1
-      fi
-      echo "=== E2E PASS ==="
+      bun -e "
+      async function send(body, headers = {}) {
+        const res = await fetch('http://127.0.0.1:8788', { method: 'POST', body, headers });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        console.log('sent:', body.slice(0, 40));
+      }
+      await send('e2e test 1: build failed');
+      await send('e2e test 2: deploy succeeded', { 'x-chat-id': 'ci' });
+      await send('e2e test 3: tests passed');
+      await new Promise(r => setTimeout(r, 2000));
+
+      const fs = await import('fs');
+      const home = process.env.HOME || '/root';
+      const state = JSON.parse(fs.readFileSync(home + '/.claude/channels/resilient-webhook/state.json', 'utf-8'));
+      console.log('pending:', state.pendingEvents.length);
+      if (state.pendingEvents.length !== 3) {
+        console.error('FAIL: expected 3 pending events, got', state.pendingEvents.length);
+        console.error(JSON.stringify(state, null, 2));
+        process.exit(1);
+      }
+      for (const e of state.pendingEvents) {
+        console.log('  seq=' + e.seq, e.content);
+      }
+      console.log('E2E PASS');
+      "
     - kill %1 2>/dev/null || true
