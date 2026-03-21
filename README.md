@@ -27,7 +27,7 @@ Pick a transport and add it to your project or user-level `.mcp.json`:
   "mcpServers": {
     "resilient-webhook": {
       "command": "bunx",
-      "args": ["github:hyperdrive-bot/claude-code-resilient-channel/src/server.ts"]
+      "args": ["-y", "@hyperdrive.bot/resilient-channel/src/server.ts"]
     }
   }
 }
@@ -39,7 +39,7 @@ Pick a transport and add it to your project or user-level `.mcp.json`:
   "mcpServers": {
     "resilient-telegram": {
       "command": "bunx",
-      "args": ["github:hyperdrive-bot/claude-code-resilient-channel/src/server-telegram.ts"]
+      "args": ["-y", "@hyperdrive.bot/resilient-channel/src/server-telegram.ts"]
     }
   }
 }
@@ -51,7 +51,7 @@ Pick a transport and add it to your project or user-level `.mcp.json`:
   "mcpServers": {
     "resilient-slack": {
       "command": "bunx",
-      "args": ["github:hyperdrive-bot/claude-code-resilient-channel/src/server-slack.ts"]
+      "args": ["-y", "@hyperdrive.bot/resilient-channel/src/server-slack.ts"]
     }
   }
 }
