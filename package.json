@@ -11,7 +11,9 @@
   "scripts": {
     "start:webhook": "bun run src/server.ts",
     "start:telegram": "bun run src/server-telegram.ts",
-    "start:slack": "bun run src/server-slack.ts"
+    "start:slack": "bun run src/server-slack.ts",
+    "test": "echo 'no tests yet'",
+    "build": "echo 'no build step — TypeScript runs directly via bun'"
   },
   "keywords": ["claude-code", "mcp", "channels", "telegram", "slack", "self-healing"],
   "repository": {
