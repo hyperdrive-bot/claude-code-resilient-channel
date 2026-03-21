@@ -1,5 +1,5 @@
 {
-  "name": "@anthropic-tools/resilient-channel",
+  "name": "@hyperdrive.bot/resilient-channel",
   "version": "0.1.0",
   "description": "Transport-agnostic self-healing MCP channel middleware for Claude Code",
   "type": "module",

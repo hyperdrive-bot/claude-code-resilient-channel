@@ -1,0 +1,10 @@
+# Use DevSquad CI Library for npm package publishing
+include:
+  - project: 'dev_squad/ci'
+    file: 'templates/npm/PackagePublishing.gitlab-ci.yml'
+
+# Configure for @hyperdrive.bot scope
+variables:
+  NPM_SCOPE: "@hyperdrive.bot"
+  # NPM_TOKEN is set in GitLab CI/CD Variables (Protected)
+  # DS_GITLAB_TOKEN is set in GitLab CI/CD Variables (Protected) for git push permissions
