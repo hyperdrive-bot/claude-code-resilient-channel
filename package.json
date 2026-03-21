@@ -1,6 +1,6 @@
 {
   "name": "@hyperdrive.bot/resilient-channel",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Transport-agnostic self-healing MCP channel middleware for Claude Code",
   "type": "module",
   "bin": {
@@ -15,7 +15,14 @@
     "test": "echo 'no tests yet'",
     "build": "echo 'no build step — TypeScript runs directly via bun'"
   },
-  "keywords": ["claude-code", "mcp", "channels", "telegram", "slack", "self-healing"],
+  "keywords": [
+    "claude-code",
+    "mcp",
+    "channels",
+    "telegram",
+    "slack",
+    "self-healing"
+  ],
   "repository": {
     "type": "git",
     "url": "https://github.com/hyperdrive-bot/claude-code-resilient-channel"
