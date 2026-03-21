@@ -9,19 +9,11 @@ variables:
   # NPM_TOKEN is set in GitLab CI/CD Variables (Protected)
   # DS_GITLAB_TOKEN is set in GitLab CI/CD Variables (Protected) for git push permissions
 
-stages:
-  - .pre
-  - test
-  - e2e
-  - build
-  - publish
-  - release
-
 e2e:
-  stage: e2e
+  stage: test
   image: oven/bun:latest
   script:
-    - echo "=== Installing from local source ==="
+    - echo "=== Installing dependencies ==="
     - bun install --frozen-lockfile || bun install
     - echo "=== Starting webhook server ==="
     - bun run src/server.ts &
