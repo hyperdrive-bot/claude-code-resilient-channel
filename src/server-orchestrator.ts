@@ -153,34 +153,140 @@ function recordTerminated(entry: TerminatedEntry): void {
 }
 
 /**
- * Append one TERMINATED line to the per-session restarts.log (Story 1.3 / AC 9).
+ * Append one line to the per-session restarts.log.
  *
  * Inlined here to keep the resilient-channel package free of a cross-package
  * dependency on claude-channels. Mirrors the line format produced by
  * `packages/cli/claude-channels/src/services/restarts-log.ts:append`.
  *
+ * Format: `[YYYY-MM-DDTHH:MM:SSZ] <KIND>: key=value key=value\n`
+ *
+ * Kinds:
+ *   - STARTED    (Story 1.1) — session registered via SessionStart [API-44 fix]
+ *   - CRASH      (API-44) — Crash envelope received
+ *   - TERMINATED (Story 1.3) — SessionTerminated received
+ *
  * Errors are swallowed silently — logging must NEVER break the recovery flow.
  */
 function appendRestartsLog(
   sessionId: string,
-  details: { reason: string; exitCode: number | null; signal: string | null; killedBy: string | null },
+  kind: 'STARTED' | 'CRASH' | 'TERMINATED',
+  details: Record<string, string | number | null | undefined>,
 ): void {
   try {
     const logPath = join(REGISTRY_DIR, 'sessions', sessionId, 'restarts.log')
     const ts = new Date().toISOString()
-    const fmt = (v: string | number | null) => (v === null ? 'null' : String(v))
-    const kvs = [
-      `reason=${fmt(details.reason)}`,
-      `exitCode=${fmt(details.exitCode)}`,
-      `signal=${fmt(details.signal)}`,
-      `killedBy=${fmt(details.killedBy)}`,
-    ].join(' ')
-    const line = `[${ts}] TERMINATED: ${kvs}\n`
+    const fmt = (v: string | number | null | undefined) =>
+      v === null || v === undefined ? 'null' : String(v).replace(/\s+/g, ' ').slice(0, 500)
+    const kvs = Object.entries(details)
+      .map(([k, v]) => `${k}=${fmt(v)}`)
+      .join(' ')
+    const line = `[${ts}] ${kind}: ${kvs}\n`
     mkdirSync(dirname(logPath), { recursive: true, mode: 0o755 })
     appendFileSync(logPath, line, { flag: 'a', mode: 0o644 })
   } catch {
     // Logging must never break a recovery flow — swallow errors silently.
   }
+}
+
+// --- Crash history (API-44 — Bug 1 fix) -------------------------------------
+//
+// Mirrors `packages/cli/claude-channels/src/supervisor/crash-history.ts` —
+// the SAME on-disk shape so `claude-channels crash-history <id>` reads the
+// orchestrator's writes correctly. Inlined here (no cross-package import)
+// to keep the resilient-channel runtime self-contained.
+//
+// When ≥3 crashes land within CRASH_LOOP_WINDOW_MS for a session, emit ONE
+// alert (events.jsonl audit + stderr line) then enforce
+// CRASH_LOOP_COOLDOWN_MS before another alert is allowed.
+
+type CrashClassification = 'expected' | 'unexpected' | 'oom' | 'killed-by-supervisor'
+
+interface CrashRecord {
+  ts: number              // epoch ms — must be number to match the CLI's relativeAge() math
+  errStr: string
+  exitCode: number
+  signal: string | null
+  classification: CrashClassification
+}
+
+interface SessionCrashState {
+  crashes: CrashRecord[]
+  lastAlertAt: number | null  // epoch ms (canonical shape)
+}
+
+interface CrashHistoryFile {
+  sessions: Record<string, SessionCrashState>
+  updatedAt?: string
+}
+
+const CRASH_HISTORY_PATH = join(REGISTRY_DIR, 'crash-history.json')
+const CRASH_HISTORY_MAX = 20
+const CRASH_LOOP_WINDOW_MS = 15 * 60 * 1000
+const CRASH_LOOP_THRESHOLD = 3
+const CRASH_LOOP_COOLDOWN_MS = 30 * 60 * 1000
+
+function loadCrashHistory(): CrashHistoryFile {
+  try {
+    const raw = readFileSync(CRASH_HISTORY_PATH, 'utf-8')
+    const parsed = JSON.parse(raw) as CrashHistoryFile
+    return { sessions: parsed.sessions ?? {}, updatedAt: parsed.updatedAt }
+  } catch {
+    return { sessions: {} }
+  }
+}
+
+function saveCrashHistory(file: CrashHistoryFile): void {
+  try {
+    mkdirSync(dirname(CRASH_HISTORY_PATH), { recursive: true })
+    writeFileSync(
+      CRASH_HISTORY_PATH,
+      JSON.stringify({ ...file, updatedAt: new Date().toISOString() }, null, 2),
+    )
+  } catch {
+    // Crash recovery must never block on a logging failure.
+  }
+}
+
+function countRecentCrashes(state: SessionCrashState, nowMs: number): number {
+  const windowStart = nowMs - CRASH_LOOP_WINDOW_MS
+  return state.crashes.filter((c) => c.ts >= windowStart).length
+}
+
+function shouldFireAlert(state: SessionCrashState, nowMs: number): boolean {
+  if (countRecentCrashes(state, nowMs) < CRASH_LOOP_THRESHOLD) return false
+  if (state.lastAlertAt !== null) {
+    const cooldownEnd = state.lastAlertAt + CRASH_LOOP_COOLDOWN_MS
+    if (nowMs < cooldownEnd) return false
+  }
+  return true
+}
+
+/**
+ * Record a crash + return whether a crash-loop alert should fire NOW.
+ * Side-effect transactional: alert decision + lastAlertAt update are baked
+ * into the same disk write.
+ */
+function recordCrashAndCheckAlert(
+  sessionId: string,
+  record: CrashRecord,
+): { recentCount: number; alertFired: boolean } {
+  const file = loadCrashHistory()
+  const state: SessionCrashState = file.sessions[sessionId] ?? { crashes: [], lastAlertAt: null }
+  state.crashes.push(record)
+  if (state.crashes.length > CRASH_HISTORY_MAX) {
+    state.crashes = state.crashes.slice(-CRASH_HISTORY_MAX)
+  }
+  const nowMs = record.ts || Date.now()
+  const recentCount = countRecentCrashes(state, nowMs)
+  let alertFired = false
+  if (shouldFireAlert(state, nowMs)) {
+    state.lastAlertAt = nowMs
+    alertFired = true
+  }
+  file.sessions[sessionId] = state
+  saveCrashHistory(file)
+  return { recentCount, alertFired }
 }
 
 const STALE_THRESHOLD_MS = 30 * 60 * 1000 // 30 min
@@ -239,6 +345,8 @@ interface CallHomePayload {
   killedBy?: string | null
   // SessionStart-only field (Story 2.1)
   webhookKey?: string
+  // Crash-only field (API-44)
+  errStr?: string
 }
 
 /**
@@ -277,6 +385,15 @@ function processCallHome(payload: CallHomePayload): string | null {
       }
       sessions.set(payload.sessionId, entry)
       saveRegistry(sessions)
+      // [API-44 fix — Bug 2] Write STARTED line to per-session restarts.log.
+      // Previously dead path: Story 1.1 only wired STARTED into claude-channels'
+      // session-registry.ts, but the orchestrator inlines its own register and
+      // never called into that helper.
+      appendRestartsLog(payload.sessionId, 'STARTED', {
+        name: entry.name,
+        cwd: entry.cwd,
+        pid: payload.pid ?? null,
+      })
       return `[SESSION STARTED] ${entry.name} (${payload.sessionId.slice(0, 8)}) in ${entry.cwd}${entry.webhookUrl ? ` — webhook: ${entry.webhookUrl}` : ''}`
     }
 
@@ -356,7 +473,7 @@ function processCallHome(payload: CallHomePayload): string | null {
         killedBy: null,
         terminatedAt: now,
       })
-      appendRestartsLog(payload.sessionId, {
+      appendRestartsLog(payload.sessionId, 'TERMINATED', {
         reason: 'unknown',
         exitCode: null,
         signal: null,
@@ -364,6 +481,58 @@ function processCallHome(payload: CallHomePayload): string | null {
       })
       saveRegistry(sessions)
       return `[SESSION ENDED] ${name}`
+    }
+
+    case 'Crash': {
+      // [API-44 fix — Bug 1] Route Crash envelopes to inline crash-history
+      // persistence + per-session restarts.log + crash-loop alert detection.
+      // Silent path (no MCP fan-out) — alerts are surfaced via events.jsonl
+      // and logged to stderr; transports can subscribe by tailing the audit.
+      // The on-disk shape MUST match `claude-channels/src/supervisor/crash-history.ts`
+      // (epoch-ms `ts`, required `classification`) so the CLI reads it correctly.
+      const exitCode = payload.exitCode ?? 0
+      const signal = payload.signal ?? null
+      const errStr = (payload.errStr || '').slice(0, 2000)
+      // Classification carried through the payload; default 'unexpected' if absent.
+      // Acceptable values: 'expected' | 'unexpected' | 'oom' | 'killed-by-supervisor'.
+      const classification: CrashClassification =
+        ((payload as CallHomePayload & { classification?: CrashClassification }).classification) || 'unexpected'
+      const tsMs = Date.parse(now) || Date.now()
+      const record: CrashRecord = { ts: tsMs, exitCode, signal, errStr, classification }
+      const { recentCount, alertFired } = recordCrashAndCheckAlert(payload.sessionId, record)
+      appendRestartsLog(payload.sessionId, 'CRASH', {
+        exitCode,
+        signal,
+        classification,
+        recent_count: recentCount,
+        err: errStr.slice(0, 200),
+      })
+      // Audit stream — transports / dashboards can tail this for crashes + alerts.
+      appendEventsLog({
+        ts: now,
+        type: 'crash',
+        sessionId: payload.sessionId,
+        exitCode,
+        signal,
+        errStr: errStr.slice(0, 500),
+        recent_count: recentCount,
+        alert_fired: alertFired,
+      })
+      if (alertFired) {
+        const sessionName = sessions.get(payload.sessionId)?.name || payload.name || payload.sessionId.slice(0, 8)
+        console.error(
+          `[orchestrator] 🚨 CRASH-LOOP ALERT: ${sessionName} (${payload.sessionId.slice(0, 8)}) — ${recentCount} crashes in 15min. ` +
+          `Last error: ${errStr.slice(0, 300)}. Next alert in 30 min.`,
+        )
+        appendEventsLog({
+          ts: now,
+          type: 'crash-loop-alert',
+          sessionId: payload.sessionId,
+          name: sessionName,
+          recent_count: recentCount,
+        })
+      }
+      return null
     }
 
     case 'SessionTerminated': {
@@ -389,7 +558,7 @@ function processCallHome(payload: CallHomePayload): string | null {
       if (ending) {
         sessions.delete(payload.sessionId)
       }
-      appendRestartsLog(payload.sessionId, { reason, exitCode, signal, killedBy })
+      appendRestartsLog(payload.sessionId, 'TERMINATED', { reason, exitCode, signal, killedBy })
       saveRegistry(sessions)
       return null
     }
