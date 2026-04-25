@@ -166,6 +166,7 @@ export const REGISTRY_PATH = join(REGISTRY_DIR, 'registry.json')
 export const ORCHESTRATOR_KEY_PATH = join(REGISTRY_DIR, 'key')
 export const EVENTS_LOG_PATH = join(REGISTRY_DIR, 'events.jsonl')
 export const CRASH_HISTORY_PATH = join(REGISTRY_DIR, 'crash-history.json')
+export const TELEGRAM_INBOX_PATH = join(REGISTRY_DIR, 'telegram-inbox.jsonl')
 
 export const RECENTLY_TERMINATED_CAP = 50
 export const CRASH_HISTORY_MAX = 20
@@ -977,14 +978,77 @@ export function createOrchestratorWebhookHandler(
 // ─── Boot helper ────────────────────────────────────────────────────────────
 
 /**
+ * API-46 — Wire `onEvent` on a Telegram transport so inbound free-form text
+ * (and voice/photo/etc) is persisted to a per-daemon inbox jsonl + events.jsonl
+ * audit stream. Without this the transport's polling fires but `onEvent`
+ * defaults to a no-op and messages fall on the floor.
+ *
+ * Persistence shape (one JSON object per line):
+ *   {
+ *     ts: ISO timestamp,
+ *     senderId: telegram user id,
+ *     senderName, senderUsername (best-effort),
+ *     chatId,
+ *     content: text or "(voice message)" / "(photo)" etc,
+ *     filePath, fileName, extraFiles  (optional, when media)
+ *   }
+ *
+ * Idempotent: safe to call once per process. Returns the inbox path for
+ * caller logging.
+ */
+export function wireTelegramInbox(
+  transport: { onEvent: (event: InboundEvent) => void } | null,
+  inboxPath: string = TELEGRAM_INBOX_PATH,
+): string | null {
+  if (!transport) return null
+  transport.onEvent = (event: InboundEvent) => {
+    const line = {
+      ts: event.timestamp,
+      externalId: event.externalId,
+      senderId: event.senderId,
+      senderName: event.routing?.sender_name ?? '',
+      senderUsername: event.routing?.sender_username ?? '',
+      chatId: event.routing?.chat_id ?? '',
+      content: event.content,
+      ...(event.filePath ? { filePath: event.filePath } : {}),
+      ...(event.fileName ? { fileName: event.fileName } : {}),
+      ...(event.extraFiles?.length ? { extraFiles: event.extraFiles } : {}),
+    }
+    try {
+      mkdirSync(dirname(inboxPath), { recursive: true })
+      appendFileSync(inboxPath, JSON.stringify(line) + '\n', { flag: 'a', mode: 0o644 })
+    } catch (err) {
+      console.error(`[orchestrator] telegram inbox append failed: ${err}`)
+    }
+    appendEventsLog({
+      type: 'telegram-inbound',
+      ts: event.timestamp,
+      senderId: event.senderId,
+      senderName: line.senderName,
+      chatId: line.chatId,
+      contentPreview: event.content.slice(0, 120),
+      hasFile: Boolean(event.filePath),
+    })
+    console.error(
+      `[orchestrator-daemon] telegram inbound from ${line.senderName || line.senderId}: ${event.content.slice(0, 80)}`,
+    )
+  }
+  return inboxPath
+}
+
+/**
  * One-call boot helper for both entrypoints. Loads registry, prunes stale
- * sessions, builds dispatchers, wires audit. Returns the bag of state both
- * entrypoints need to wire up their HTTP listener.
+ * sessions, builds dispatchers, wires audit + telegram inbox, and force-starts
+ * the Telegram transport when configured (so free-form text messages are
+ * captured immediately, not lazily on first approval-request).
+ *
+ * Returns the bag of state both entrypoints need to wire up their HTTP listener.
  */
 export function bootOrchestratorState(): {
   sessions: Map<string, SessionEntry>
   pendingApprovals: PendingApprovals
   dispatchers: ApprovalDispatchers
+  telegramInboxPath: string | null
 } {
   const sessions = loadRegistry()
   const pruned = pruneStale(sessions)
@@ -997,7 +1061,19 @@ export function bootOrchestratorState(): {
   pendingApprovals.start()
 
   const dispatchers = buildApprovalDispatchers(pendingApprovals)
-  return { sessions, pendingApprovals, dispatchers }
+
+  // API-46 — wire telegram inbox + force-start polling so free-form text
+  // messages are captured immediately. Without this, polling only kicks in
+  // lazily on the first approval-request and free text is dropped.
+  const telegramInboxPath = wireTelegramInbox(dispatchers.outboundTelegram)
+  if (dispatchers.outboundTelegram && telegramInboxPath) {
+    void dispatchers.outboundTelegram.start().catch((err) => {
+      console.error(`[orchestrator] Telegram polling start failed: ${err}`)
+    })
+    console.error(`[orchestrator] Telegram inbox: ${telegramInboxPath}`)
+  }
+
+  return { sessions, pendingApprovals, dispatchers, telegramInboxPath }
 }
 
 /** Render the registry summary used in the MCP-mode instructions block. */

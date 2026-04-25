@@ -79,7 +79,7 @@ if (peer === 'healthy') {
   process.exit(0)
 }
 
-const { sessions, pendingApprovals, dispatchers } = bootOrchestratorState()
+const { sessions, pendingApprovals, dispatchers, telegramInboxPath } = bootOrchestratorState()
 
 const handler = createOrchestratorWebhookHandler({
   keyPath: ORCHESTRATOR_KEY_PATH,
@@ -93,7 +93,7 @@ console.error(`[orchestrator-daemon] Starting on port ${PORT}`)
 console.error(`[orchestrator-daemon] Registry: ${REGISTRY_PATH}`)
 console.error(`[orchestrator-daemon] Active sessions: ${sessions.size}`)
 console.error(
-  `[orchestrator-daemon] Telegram dispatch: ${dispatchers.outboundTelegram ? 'enabled' : 'disabled (TELEGRAM_BOT_TOKEN unset)'}`,
+  `[orchestrator-daemon] Telegram dispatch: ${dispatchers.outboundTelegram ? 'enabled (polling started, inbox: ' + telegramInboxPath + ')' : 'disabled (TELEGRAM_BOT_TOKEN unset)'}`,
 )
 console.error(
   `[orchestrator-daemon] Slack dispatch: ${dispatchers.outboundSlack ? 'enabled' : 'disabled (SLACK_BOT_TOKEN/SLACK_APP_TOKEN unset)'}`,
