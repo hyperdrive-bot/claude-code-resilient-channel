@@ -60,6 +60,12 @@ export interface SessionEntry {
   lastHeartbeatAt: string | null
   terminationReason?: TerminationReason
   webhookKey?: string
+  /**
+   * API-47 — opt-in role marker. When set to 'orchestrator-chat', the daemon
+   * forwards Telegram inbound messages to this session's webhookUrl so it
+   * can act as the operator-chat consumer. Auto-spawned via tmux at boot.
+   */
+  role?: 'orchestrator-chat'
 }
 
 export interface TerminatedEntry {
@@ -121,6 +127,9 @@ export interface CallHomePayload {
   webhookKey?: string
   errStr?: string
   classification?: CrashClassification
+  /** API-47 — opt-in session role. 'orchestrator-chat' marks the session as
+   *  the auto-spawned operator-chat consumer for forwarded Telegram messages. */
+  role?: 'orchestrator-chat'
 }
 
 interface ApprovalRequestPayload {
@@ -364,6 +373,7 @@ export function processCallHome(
         existing.lastUpdateAt = now
         if (payload.name && payload.name !== 'unknown') existing.name = payload.name
         if (payload.webhookKey) existing.webhookKey = payload.webhookKey
+        if (payload.role) existing.role = payload.role
         saveRegistry(sessions)
         return `[SESSION UPDATED] ${existing.name} (${payload.sessionId.slice(0, 8)}) — webhook: ${existing.webhookUrl}`
       }
@@ -379,6 +389,7 @@ export function processCallHome(
         lastUpdateAt: now,
         lastHeartbeatAt: null,
         ...(payload.webhookKey ? { webhookKey: payload.webhookKey } : {}),
+        ...(payload.role ? { role: payload.role } : {}),
       }
       sessions.set(payload.sessionId, entry)
       saveRegistry(sessions)
@@ -386,8 +397,9 @@ export function processCallHome(
         name: entry.name,
         cwd: entry.cwd,
         pid: payload.pid ?? null,
+        ...(entry.role ? { role: entry.role } : {}),
       })
-      return `[SESSION STARTED] ${entry.name} (${payload.sessionId.slice(0, 8)}) in ${entry.cwd}${entry.webhookUrl ? ` — webhook: ${entry.webhookUrl}` : ''}`
+      return `[SESSION STARTED] ${entry.name} (${payload.sessionId.slice(0, 8)})${entry.role ? ` [${entry.role}]` : ''} in ${entry.cwd}${entry.webhookUrl ? ` — webhook: ${entry.webhookUrl}` : ''}`
     }
 
     case 'Stop': {
@@ -911,6 +923,35 @@ export function createOrchestratorWebhookHandler(
     const chatId =
       req.headers.get('x-chat-id') || url.searchParams.get('chat_id') || 'default'
 
+    // API-47 — `/telegram/send` proxy endpoint. Lets the orchestrator-chat
+    // session (or any signed caller) ask the daemon to forward a message
+    // to Telegram via the daemon's outbound transport. Body shape:
+    //   { chatId: "8795666605", text: "olá" }
+    if (url.pathname === '/telegram/send') {
+      try {
+        const payload = JSON.parse(body) as { chatId?: string | number; text?: string }
+        if (!payload.chatId || typeof payload.text !== 'string') {
+          return new Response('chatId + text required', { status: 400 })
+        }
+        const tg = opts.dispatchers.outboundTelegram
+        if (!tg) {
+          return new Response('telegram transport not configured', { status: 503 })
+        }
+        await tg.send(String(payload.chatId), payload.text)
+        appendEventsLog({
+          type: 'telegram-outbound',
+          ts: new Date().toISOString(),
+          chatId: String(payload.chatId),
+          textPreview: payload.text.slice(0, 120),
+          via: senderId,
+        })
+        return new Response('sent', { status: 200 })
+      } catch (err) {
+        console.error(`[orchestrator] /telegram/send failed: ${err}`)
+        return new Response(`send failed: ${err}`, { status: 500 })
+      }
+    }
+
     let content = body
     let routing: Record<string, string> = {
       chat_id: chatId,
@@ -977,6 +1018,243 @@ export function createOrchestratorWebhookHandler(
 
 // ─── Boot helper ────────────────────────────────────────────────────────────
 
+// ─── Orchestrator-chat session helpers (API-47) ─────────────────────────────
+
+/**
+ * Find the (single) registered orchestrator-chat session in the registry.
+ * Returns null when no session has `role: 'orchestrator-chat'` yet.
+ */
+export function findOrchestratorChatSession(
+  sessions: Map<string, SessionEntry>,
+): SessionEntry | null {
+  for (const entry of sessions.values()) {
+    if (entry.role === 'orchestrator-chat' && entry.status !== 'ended') {
+      return entry
+    }
+  }
+  return null
+}
+
+/**
+ * POST a Telegram-inbound forward envelope to the orchestrator-chat session's
+ * webhook so the live Claude session can react. Best-effort: failures (peer
+ * down, signature mismatch, etc) are logged but don't fail the inbox write.
+ *
+ * The envelope shape mirrors approval-response: orchestrator → session POST,
+ * signed with the session's `webhookKey` so the session-webhook MCP server
+ * accepts it.
+ */
+export async function forwardToOrchestratorChat(
+  sessions: Map<string, SessionEntry>,
+  event: InboundEvent,
+): Promise<void> {
+  const target = findOrchestratorChatSession(sessions)
+  if (!target?.webhookUrl || !target.webhookKey) return
+
+  const envelope = {
+    id: randomUUID(),
+    from: 'orchestrator',
+    to: target.sessionId,
+    type: 'telegram-inbound' as const,
+    timestamp: event.timestamp,
+    payload: {
+      externalId: event.externalId,
+      senderId: event.senderId,
+      senderName: event.routing?.sender_name ?? '',
+      senderUsername: event.routing?.sender_username ?? '',
+      chatId: event.routing?.chat_id ?? '',
+      content: event.content,
+      ...(event.filePath ? { filePath: event.filePath } : {}),
+      ...(event.fileName ? { fileName: event.fileName } : {}),
+    },
+  }
+
+  const body = JSON.stringify(envelope)
+  const sig = signBody(target.webhookKey, body)
+
+  try {
+    const res = await fetch(target.webhookUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-sender-id': 'orchestrator',
+        'x-chat-id': 'orchestrator-chat',
+        'x-sender-sig': sig,
+      },
+      body,
+      signal: AbortSignal.timeout(5_000),
+    })
+    if (!res.ok) {
+      console.error(
+        `[orchestrator] orchestrator-chat forward → ${target.webhookUrl} HTTP ${res.status}`,
+      )
+    }
+  } catch (err) {
+    console.error(`[orchestrator] orchestrator-chat forward failed: ${err}`)
+  }
+}
+
+// ─── Orchestrator-chat auto-spawn (API-47) ──────────────────────────────────
+
+const ORCHESTRATOR_CHAT_TMUX_SESSION = 'orchestrator-chat'
+const ORCHESTRATOR_CHAT_DIR = join(REGISTRY_DIR, 'orchestrator-chat')
+const ORCHESTRATOR_CHAT_PROMPT_FILE = join(ORCHESTRATOR_CHAT_DIR, 'prompt.md')
+const ORCHESTRATOR_CHAT_TEMPLATE = join(
+  // Walk up from src/ to the package root, then into templates/
+  dirname(dirname(REGISTRY_PATH)), // arbitrary; replaced below
+  '',
+)
+
+function tmuxHasSession(name: string): boolean {
+  // Use the `=name` literal-match prefix — without it, tmux does prefix
+  // matching (e.g. `orchestrator-chat` would match a `orchestrator-chat-rep`
+  // session) and we get false-positives that block re-spawn.
+  try {
+    const { execSync } = require('child_process') as typeof import('child_process')
+    execSync(`tmux has-session -t ${JSON.stringify('=' + name)}`, { stdio: 'ignore' })
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Auto-spawn the orchestrator-chat tmux session. Idempotent:
+ *   - If a tmux session with the same name already exists → no-op (alive)
+ *   - Else, create the prompt file from the bundled template (if missing) and
+ *     spawn `tmux new-session -d -s orchestrator-chat 'claude --continue ...'`
+ *
+ * The Claude session inside tmux is responsible for registering itself with
+ * the orchestrator daemon (via the existing call-home-session-start.sh hook
+ * + setting `role=orchestrator-chat` in its SessionStart payload).
+ *
+ * Returns the tmux session name on spawn / already-running, or null when
+ * spawn is skipped (tmux missing, claude binary missing, ORCHESTRATOR_CHAT_AUTOSTART=0).
+ */
+export function maybeSpawnOrchestratorChat(opts?: {
+  templatePath?: string
+  claudeBin?: string
+  cwd?: string
+}): string | null {
+  if (process.env.ORCHESTRATOR_CHAT_AUTOSTART === '0') {
+    console.error('[orchestrator] orchestrator-chat autostart disabled (ORCHESTRATOR_CHAT_AUTOSTART=0)')
+    return null
+  }
+
+  const { execSync } = require('child_process') as typeof import('child_process')
+
+  // Ensure tmux + claude exist
+  try {
+    execSync('command -v tmux', { stdio: 'ignore' })
+  } catch {
+    console.error('[orchestrator] orchestrator-chat skipped: tmux not in PATH')
+    return null
+  }
+  const claudeBin = opts?.claudeBin ?? '/usr/local/bin/claude'
+  try {
+    execSync(`test -x ${JSON.stringify(claudeBin)}`, { stdio: 'ignore' })
+  } catch {
+    console.error(`[orchestrator] orchestrator-chat skipped: claude binary not at ${claudeBin}`)
+    return null
+  }
+
+  if (tmuxHasSession(ORCHESTRATOR_CHAT_TMUX_SESSION)) {
+    console.error(
+      `[orchestrator] orchestrator-chat tmux session "${ORCHESTRATOR_CHAT_TMUX_SESSION}" already running — skipping spawn`,
+    )
+    return ORCHESTRATOR_CHAT_TMUX_SESSION
+  }
+
+  // Create per-orchestrator dir + copy prompt template if missing
+  mkdirSync(ORCHESTRATOR_CHAT_DIR, { recursive: true })
+  if (!existsSync(ORCHESTRATOR_CHAT_PROMPT_FILE)) {
+    const templatePath =
+      opts?.templatePath ??
+      join(
+        // resilient-channel/src/orchestrator-core.ts → resilient-channel/templates/orchestrator-chat-prompt.md
+        dirname(new URL(import.meta.url).pathname),
+        '..',
+        'templates',
+        'orchestrator-chat-prompt.md',
+      )
+    try {
+      const tpl = readFileSync(templatePath, 'utf-8')
+      writeFileSync(ORCHESTRATOR_CHAT_PROMPT_FILE, tpl)
+      console.error(
+        `[orchestrator] orchestrator-chat prompt initialized at ${ORCHESTRATOR_CHAT_PROMPT_FILE}`,
+      )
+    } catch (err) {
+      console.error(
+        `[orchestrator] orchestrator-chat prompt template not found at ${templatePath} — skip spawn (${err})`,
+      )
+      return null
+    }
+  }
+
+  // Spawn detached tmux session.
+  // Use --dangerously-load-development-channels server:session-webhook so the
+  // session boots its session-webhook MCP server and registers via the
+  // existing call-home-session-start.sh hook with role=orchestrator-chat
+  // (set via env CLAUDE_SESSION_ROLE which the hook propagates into the
+  // SessionStart payload).
+  //
+  // Working directory MUST be a Claude-trusted folder (super-repo by default).
+  // Otherwise Claude prompts "Yes, I trust this folder" and the session sits
+  // blocked forever. After spawn, we send Enter twice (asynchronously) to
+  // dismiss:
+  //   1. The dev-channels confirmation prompt
+  //   2. (in untrusted dirs) the trust-folder prompt
+  // Sending Enter when no prompt is on screen is harmless.
+  const cwd = opts?.cwd ?? '/Users/marcelo/Developer/ds/super-repo'
+  // Use `tmux -e KEY=VAL new-session` so CLAUDE_SESSION_ROLE actually lands in
+  // the spawned claude's environment (env-prefix-on-cmd is interpreted by the
+  // shell tmux exec'd; doesn't propagate to the child binary on macOS).
+  const cmd =
+    `${JSON.stringify(claudeBin)} ` +
+    `--dangerously-skip-permissions --dangerously-load-development-channels server:session-webhook`
+
+  try {
+    const out = execSync(
+      `tmux new-session -d -e CLAUDE_SESSION_ROLE=orchestrator-chat ` +
+        `-s ${JSON.stringify(ORCHESTRATOR_CHAT_TMUX_SESSION)} ` +
+        `-c ${JSON.stringify(cwd)} ${JSON.stringify(cmd)} 2>&1`,
+      { stdio: ['ignore', 'pipe', 'pipe'] },
+    )
+    if (out && out.length > 0) {
+      console.error(`[orchestrator] tmux spawn output: ${out.toString().trim()}`)
+    }
+
+    // Auto-dismiss any startup prompts. Two Enters across ~6s covers both
+    // trust-folder and dev-channels confirmations regardless of order.
+    setTimeout(() => {
+      try {
+        execSync(`tmux send-keys -t ${JSON.stringify(ORCHESTRATOR_CHAT_TMUX_SESSION)} Enter`, {
+          stdio: 'ignore',
+        })
+      } catch {
+        /* best-effort */
+      }
+    }, 3_000)
+    setTimeout(() => {
+      try {
+        execSync(`tmux send-keys -t ${JSON.stringify(ORCHESTRATOR_CHAT_TMUX_SESSION)} Enter`, {
+          stdio: 'ignore',
+        })
+      } catch {
+        /* best-effort */
+      }
+    }, 6_000)
+
+    console.error(
+      `[orchestrator] orchestrator-chat spawned in tmux session "${ORCHESTRATOR_CHAT_TMUX_SESSION}" — attach via: tmux attach -t ${ORCHESTRATOR_CHAT_TMUX_SESSION}`,
+    )
+    return ORCHESTRATOR_CHAT_TMUX_SESSION
+  } catch (err) {
+    console.error(`[orchestrator] orchestrator-chat tmux spawn failed: ${err}`)
+    return null
+  }
+}
+
 /**
  * API-46 — Wire `onEvent` on a Telegram transport so inbound free-form text
  * (and voice/photo/etc) is persisted to a per-daemon inbox jsonl + events.jsonl
@@ -999,6 +1277,7 @@ export function createOrchestratorWebhookHandler(
 export function wireTelegramInbox(
   transport: { onEvent: (event: InboundEvent) => void } | null,
   inboxPath: string = TELEGRAM_INBOX_PATH,
+  sessions?: Map<string, SessionEntry>,
 ): string | null {
   if (!transport) return null
   transport.onEvent = (event: InboundEvent) => {
@@ -1032,6 +1311,13 @@ export function wireTelegramInbox(
     console.error(
       `[orchestrator-daemon] telegram inbound from ${line.senderName || line.senderId}: ${event.content.slice(0, 80)}`,
     )
+
+    // API-47 — forward to the auto-spawned orchestrator-chat session if one
+    // has registered. Fire-and-forget; relay errors logged but never block
+    // the inbox write or audit emit.
+    if (sessions) {
+      void forwardToOrchestratorChat(sessions, event)
+    }
   }
   return inboxPath
 }
@@ -1065,12 +1351,19 @@ export function bootOrchestratorState(): {
   // API-46 — wire telegram inbox + force-start polling so free-form text
   // messages are captured immediately. Without this, polling only kicks in
   // lazily on the first approval-request and free text is dropped.
-  const telegramInboxPath = wireTelegramInbox(dispatchers.outboundTelegram)
+  // API-47 — pass `sessions` so each inbound message also triggers a forward
+  // to the orchestrator-chat session (if one has registered with role).
+  const telegramInboxPath = wireTelegramInbox(dispatchers.outboundTelegram, undefined, sessions)
   if (dispatchers.outboundTelegram && telegramInboxPath) {
     void dispatchers.outboundTelegram.start().catch((err) => {
       console.error(`[orchestrator] Telegram polling start failed: ${err}`)
     })
     console.error(`[orchestrator] Telegram inbox: ${telegramInboxPath}`)
+
+    // API-47 — auto-spawn the orchestrator-chat tmux session if not already
+    // running. Fire-and-forget; spawn failures (tmux missing, claude missing)
+    // are logged but don't block daemon boot.
+    maybeSpawnOrchestratorChat()
   }
 
   return { sessions, pendingApprovals, dispatchers, telegramInboxPath }
