@@ -14,6 +14,12 @@ import TelegramBot from 'node-telegram-bot-api'
 import { mkdirSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import type { ChannelTransport, InboundEvent } from './types.js'
+import { handleCallback, type CallbackPending } from './transports/telegram/callbacks.js'
+import {
+  buildSingleSelectKeyboard,
+  buildMultiSelectKeyboard,
+  type KeyboardOption,
+} from './transports/telegram/keyboards.js'
 
 export class TelegramTransport implements ChannelTransport {
   name = 'telegram'
@@ -22,8 +28,18 @@ export class TelegramTransport implements ChannelTransport {
   private bot: TelegramBot
   private token: string
   private inboxDir: string
+  /**
+   * Story 3.1 — shared pending-approvals map. Wired by the orchestrator at
+   * boot. Optional so non-orchestrator deployments (single-session telegram
+   * relay) don't pay the price of carrying approval state.
+   */
+  private pendingApprovals: CallbackPending | null = null
 
-  constructor(token: string, inboxDir?: string) {
+  constructor(
+    token: string,
+    inboxDir?: string,
+    opts: { pendingApprovals?: CallbackPending } = {},
+  ) {
     this.token = token
     this.bot = new TelegramBot(token, { polling: false })
     this.inboxDir = inboxDir ?? join(
@@ -31,10 +47,30 @@ export class TelegramTransport implements ChannelTransport {
       '.claude', 'channels', 'resilient-telegram', 'inbox',
     )
     mkdirSync(this.inboxDir, { recursive: true })
+    this.pendingApprovals = opts.pendingApprovals ?? null
+  }
+
+  /** Inject (or replace) the pending-approvals map after construction. */
+  setPendingApprovals(pending: CallbackPending): void {
+    this.pendingApprovals = pending
   }
 
   async start(): Promise<void> {
-    this.bot.startPolling({ restart: true })
+    // Story 3.1 — make `allowed_updates` explicit so the poller carries
+    // `callback_query` updates alongside the existing `message` traffic.
+    this.bot.startPolling({
+      restart: true,
+      params: { allowed_updates: ['message', 'callback_query'] },
+    })
+
+    this.bot.on('callback_query', async (query) => {
+      if (!this.pendingApprovals) return
+      try {
+        await handleCallback(query, this.pendingApprovals, { bot: this.bot })
+      } catch (err) {
+        console.error(`[telegram] callback_query handler error: ${err}`)
+      }
+    })
 
     this.bot.on('message', async (msg) => {
       const senderId = String(msg.from?.id ?? 'unknown')
@@ -159,6 +195,35 @@ export class TelegramTransport implements ChannelTransport {
 
   async send(destination: string, text: string): Promise<void> {
     await this.bot.sendMessage(destination, text, { parse_mode: 'Markdown' })
+  }
+
+  /**
+   * Story 3.1 — render an approval-request as a Telegram message with an
+   * inline keyboard. Single-select uses one button per option; multi-select
+   * uses toggle buttons + a submit row.
+   *
+   * `destination` is the Telegram chat id (string or numeric).
+   */
+  async dispatchApprovalRequest(
+    destination: string | number,
+    args: {
+      questionId: string
+      question: string
+      options: KeyboardOption[]
+      multiSelect: boolean
+      context?: string
+    },
+  ): Promise<void> {
+    const reply_markup = args.multiSelect
+      ? buildMultiSelectKeyboard(args.questionId, args.options, [])
+      : buildSingleSelectKeyboard(args.questionId, args.options)
+    const text = args.context
+      ? `${args.question}\n\n_${args.context}_`
+      : args.question
+    await this.bot.sendMessage(destination, text, {
+      parse_mode: 'Markdown',
+      reply_markup,
+    })
   }
 
   private async downloadFile(fileId: string, fileName: string): Promise<string> {

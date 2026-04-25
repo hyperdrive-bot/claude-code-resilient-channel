@@ -33,9 +33,9 @@ function resolve(names: string[], label: string): string {
   process.exit(1)
 }
 
-const botToken = resolve(['CLAUDE_CODE_SLACK_BOT_TOKEN', 'SLACK_BOT_TOKEN'], 'Bot token')
-const appToken = resolve(['CLAUDE_CODE_SLACK_APP_TOKEN', 'SLACK_APP_TOKEN'], 'App token')
-const allowedRaw = resolve(['CLAUDE_CODE_SLACK_USER_ID', 'SLACK_ALLOWED_IDS'], 'Allowed IDs')
+const botToken = resolve(['ORCH_SLACK_BOT_TOKEN'], 'Bot token')
+const appToken = resolve(['ORCH_SLACK_APP_TOKEN'], 'App token')
+const allowedRaw = resolve(['ORCH_SLACK_USER_ID'], 'Allowed IDs')
 
 const transport = new SlackTransport(botToken, appToken)
 const allowlist = new Set(allowedRaw.split(',').map((id) => id.trim()))

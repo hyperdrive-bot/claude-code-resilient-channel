@@ -261,28 +261,51 @@ export class ResilientChannel {
       return
     }
 
-    // Emit session resume notification
-    const resumeContent = [
+    // Cap replay to avoid flooding Claude with hundreds of notifications.
+    // Summarize older events, only replay the most recent ones.
+    const MAX_REPLAY = 20
+    const skipped = pending.length > MAX_REPLAY ? pending.slice(0, pending.length - MAX_REPLAY) : []
+    const toReplay = pending.length > MAX_REPLAY ? pending.slice(pending.length - MAX_REPLAY) : pending
+
+    // Build resume summary
+    const resumeParts = [
       `Session #${this.state.sessionCount} resumed.`,
       this.state.contextSummary
         ? `Prior context: ${this.state.contextSummary}`
         : 'No prior context saved.',
-      pending.length > 0
-        ? `${pending.length} events buffered while offline — replaying now.`
-        : 'No pending events.',
-    ].join(' ')
+    ]
+
+    if (skipped.length > 0) {
+      // Summarize skipped events by type instead of replaying them
+      const typeCounts: Record<string, number> = {}
+      for (const evt of skipped) {
+        const eventType = evt.routing?.event_type || 'unknown'
+        typeCounts[eventType] = (typeCounts[eventType] || 0) + 1
+      }
+      const summary = Object.entries(typeCounts)
+        .map(([t, c]) => `${c} ${t}`)
+        .join(', ')
+      resumeParts.push(`${skipped.length} older events summarized (not replayed): ${summary}.`)
+    }
+
+    if (toReplay.length > 0) {
+      resumeParts.push(`Replaying ${toReplay.length} most recent events now.`)
+    } else {
+      resumeParts.push('No pending events.')
+    }
 
     try {
       await this.mcp.notification({
         method: 'notifications/claude/channel',
         params: {
           channel: this.name,
-          content: resumeContent,
+          content: resumeParts.join(' '),
           meta: {
             event_id: 'session_resume',
             session_count: String(this.state.sessionCount),
             last_event_id: this.state.lastEventId || 'none',
             last_processed_at: this.state.lastProcessedAt || 'never',
+            skipped_count: String(skipped.length),
           },
         },
       })
@@ -290,8 +313,19 @@ export class ResilientChannel {
       this.log(`WARN: Failed to emit session_resume: ${err}`)
     }
 
-    // Replay buffered events
-    for (const buffered of pending) {
+    // Replay only recent events (audit-log ALL for traceability)
+    for (const buffered of skipped) {
+      const event: InboundEvent = {
+        externalId: buffered.externalId,
+        senderId: 'replay',
+        content: buffered.content,
+        routing: buffered.routing,
+        timestamp: buffered.receivedAt,
+      }
+      this.appendAuditLog(event, buffered.seq)
+    }
+
+    for (const buffered of toReplay) {
       const event: InboundEvent = {
         externalId: buffered.externalId,
         senderId: 'replay',
@@ -307,7 +341,7 @@ export class ResilientChannel {
     this.state.pendingEvents = []
     this.state.lastProcessedAt = new Date().toISOString()
     this.saveState()
-    this.log(`Replayed ${pending.length} buffered events`)
+    this.log(`Replayed ${toReplay.length} events (${skipped.length} summarized, not replayed)`)
   }
 
   // --- Disconnect Handling ---

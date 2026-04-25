@@ -12,7 +12,8 @@
     "start:webhook": "bun run src/server.ts",
     "start:telegram": "bun run src/server-telegram.ts",
     "start:slack": "bun run src/server-slack.ts",
-    "test": "echo 'no tests yet'",
+    "test": "vitest run --testTimeout=15000",
+    "test:coverage": "vitest run --coverage",
     "build": "echo 'no build step — TypeScript runs directly via bun'"
   },
   "keywords": [
@@ -36,5 +37,9 @@
     "@modelcontextprotocol/sdk": "^1.12.2",
     "@slack/bolt": "^4.6.0",
     "node-telegram-bot-api": "^0.67.0"
+  },
+  "devDependencies": {
+    "@vitest/coverage-v8": "^1.6.0",
+    "vitest": "^1.6.0"
   }
 }
