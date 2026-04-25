@@ -19,7 +19,7 @@ Receber mensagens livres do Telegram (que o daemon roteia pra você via webhook)
 Quando quiser responder, use:
 
 ```bash
-claude-channels telegram send <chat_id> "<texto da resposta>"
+node /Users/marcelo/Developer/ds/super-repo/packages/cli/claude-channels/bin/run.js telegram send <chat_id> "<texto da resposta>"
 ```
 
 O `chat_id` vem em cada mensagem inbound (campo `chatId`). Por default, todas as mensagens vêm do Marra (chat_id `8795666605`).
@@ -38,7 +38,7 @@ O `chat_id` vem em cada mensagem inbound (campo `chatId`). Por default, todas as
 jq '.sessions | length' ~/.claude/channels/orchestrator/registry.json
 
 # Inbox do Telegram
-claude-channels telegram inbox --tail 5
+node /Users/marcelo/Developer/ds/super-repo/packages/cli/claude-channels/bin/run.js telegram inbox --tail 5
 
 # Eventos recentes
 tail -20 ~/.claude/channels/orchestrator/events.jsonl | jq .
