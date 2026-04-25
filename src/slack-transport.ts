@@ -15,6 +15,7 @@ import { App } from '@slack/bolt'
 import { mkdirSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import type { ChannelTransport, InboundEvent } from './types.js'
+import type { CallbackPending } from './transports/telegram/callbacks.js'
 
 export class SlackTransport implements ChannelTransport {
   name = 'slack'
@@ -26,8 +27,18 @@ export class SlackTransport implements ChannelTransport {
   private teamDomain: string | null = null
   private activeThreads = new Set<string>()
   private inboxDir: string
+  /**
+   * Story 3.1 — shared pending-approvals map. Wired by the orchestrator at
+   * boot. Optional so non-orchestrator deployments don't pay the price.
+   */
+  private pendingApprovals: CallbackPending | null = null
 
-  constructor(botToken: string, appToken: string, inboxDir?: string) {
+  constructor(
+    botToken: string,
+    appToken: string,
+    inboxDir?: string,
+    opts: { pendingApprovals?: CallbackPending } = {},
+  ) {
     this.botToken = botToken
     this.inboxDir = inboxDir ?? join(
       process.env.HOME || '~',
@@ -39,6 +50,12 @@ export class SlackTransport implements ChannelTransport {
       appToken,
       socketMode: true,
     })
+    this.pendingApprovals = opts.pendingApprovals ?? null
+  }
+
+  /** Inject (or replace) the pending-approvals map after construction. */
+  setPendingApprovals(pending: CallbackPending): void {
+    this.pendingApprovals = pending
   }
 
   async start(): Promise<void> {
@@ -105,6 +122,9 @@ export class SlackTransport implements ChannelTransport {
       // Skip if no text and no file
       if (!msgText && !filePath) return
 
+      const replyTo = `${message.channel}:${message.ts}`
+      console.error(`[slack] INBOUND isDM=${isDM} dmChannel=${dmChannel} reply_to=${replyTo}`)
+
       const event: InboundEvent = {
         externalId: message.ts,
         senderId: message.user ?? 'unknown',
@@ -116,7 +136,7 @@ export class SlackTransport implements ChannelTransport {
           thread_ts: (threadTs ?? message.ts) ?? message.ts,
           sender_id: message.user ?? 'unknown',
           source: isDM ? 'dm' : 'thread_followup',
-          reply_to: `${dmChannel}:${message.ts}`,
+          reply_to: replyTo,
           ...(threadLink ? { mention_channel: message.channel, mention_thread_link: threadLink } : {}),
         },
         timestamp: new Date(parseFloat(message.ts) * 1000).toISOString(),
@@ -195,8 +215,74 @@ export class SlackTransport implements ChannelTransport {
       this.onEvent(inbound)
     })
 
+    // Story 3.1 — approval button handler. Matches Telegram callback_data
+    // encoding (`approval:<questionId>:<optionId>`) so both transports share
+    // the same `pendingApprovals` resolution path.
+    this.app.action(/^approval:.+/, async ({ ack, action, body }) => {
+      await ack()
+      if (!this.pendingApprovals) return
+      const value = (action as { value?: string }).value
+      if (typeof value !== 'string') return
+      const rest = value.slice('approval:'.length)
+      const colon = rest.indexOf(':')
+      if (colon < 0) return
+      const questionId = rest.slice(0, colon)
+      const optionId = rest.slice(colon + 1)
+      const decidedBy = (body as { user?: { id?: string } }).user?.id ?? 'unknown'
+      const outcome = this.pendingApprovals.resolve(
+        questionId,
+        [optionId],
+        decidedBy,
+      )
+      if (outcome === 'unknown') {
+        this.pendingApprovals.recordUnknown(questionId)
+      } else if (outcome === 'duplicate') {
+        this.pendingApprovals.recordDuplicate(questionId)
+      }
+    })
+
     await this.app.start()
     console.error('[slack] Socket Mode connected')
+  }
+
+  /**
+   * Story 3.1 — dispatch an approval-request as a Block Kit message.
+   *
+   * Single-select only on Slack (architecture decision; Telegram covers
+   * multi-select). Each option becomes a `button` action with the same
+   * `value` encoding used by Telegram's `callback_data`.
+   */
+  async dispatchApprovalRequest(
+    channelId: string,
+    args: {
+      questionId: string
+      question: string
+      options: Array<{ id: string; label: string }>
+      context?: string
+    },
+  ): Promise<void> {
+    const text = args.context
+      ? `${args.question}\n\n_${args.context}_`
+      : args.question
+    await this.app.client.chat.postMessage({
+      channel: channelId,
+      text: args.question,
+      blocks: [
+        {
+          type: 'section',
+          text: { type: 'mrkdwn', text },
+        },
+        {
+          type: 'actions',
+          elements: args.options.map((opt, i) => ({
+            type: 'button',
+            text: { type: 'plain_text', text: opt.label },
+            value: `approval:${args.questionId}:${opt.id}`,
+            action_id: `approval:${args.questionId}:${i}`,
+          })),
+        },
+      ],
+    })
   }
 
   async stop(): Promise<void> {
@@ -205,18 +291,19 @@ export class SlackTransport implements ChannelTransport {
   }
 
   async send(destination: string, text: string): Promise<void> {
-    // destination is the reply_to channel (DM channel ID or original channel)
-    // If it contains ":", split into channel:thread_ts
+    console.error(`[slack] SEND destination="${destination}" textLen=${text.length}`)
     const colonIdx = destination.indexOf(':')
     if (colonIdx > 0) {
       const channel = destination.slice(0, colonIdx)
       const threadTs = destination.slice(colonIdx + 1)
+      console.error(`[slack] SEND → channel=${channel} thread_ts=${threadTs}`)
       await this.app.client.chat.postMessage({
         channel,
         text,
         thread_ts: threadTs,
       })
     } else {
+      console.error(`[slack] SEND → channel=${destination} (no thread)`)
       await this.app.client.chat.postMessage({
         channel: destination,
         text,
