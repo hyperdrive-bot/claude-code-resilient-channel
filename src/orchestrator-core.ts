@@ -28,6 +28,7 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync, appendFileSync } fr
 import { dirname, join } from 'path'
 import { homedir } from 'os'
 import { randomUUID } from 'crypto'
+import { createConnection } from 'net'
 import { loadKey, sign as signBody, verify } from './auth/hmac.js'
 import { TelegramTransport } from './telegram-transport.js'
 import { SlackTransport } from './slack-transport.js'
@@ -1082,6 +1083,28 @@ export function createOrchestratorWebhookHandler(
 // ─── Orchestrator-chat session helpers (API-47) ─────────────────────────────
 
 /**
+ * TCP-probe a localhost port. Resolves true when a connection is accepted
+ * within timeoutMs, false on refusal/timeout. Used to detect zombie registry
+ * entries pointing at dead session-webhook ports.
+ */
+export function isPortAlive(port: number, timeoutMs = 500): Promise<boolean> {
+  return new Promise((resolve) => {
+    if (!port || port <= 0) return resolve(false)
+    const sock = createConnection({ port, host: '127.0.0.1', timeout: timeoutMs })
+    let settled = false
+    const finish = (alive: boolean) => {
+      if (settled) return
+      settled = true
+      sock.destroy()
+      resolve(alive)
+    }
+    sock.once('connect', () => finish(true))
+    sock.once('error', () => finish(false))
+    sock.once('timeout', () => finish(false))
+  })
+}
+
+/**
  * Find the (single) registered orchestrator-chat session in the registry.
  * Returns null when no session has `role: 'orchestrator-chat'` yet.
  */
@@ -1092,6 +1115,39 @@ export function findOrchestratorChatSession(
     if (entry.role === 'orchestrator-chat' && entry.status !== 'ended') {
       return entry
     }
+  }
+  return null
+}
+
+/**
+ * Like findOrchestratorChatSession but TCP-probes the port and evicts the
+ * entry (status → 'ended', persisted) when the port is dead — guards against
+ * zombie registry entries left behind by externally-killed tmux sessions
+ * (Marra ctrl-c'd the panel, OS reboot, etc) that never sent SessionEnd.
+ *
+ * Side effect: when eviction happens, kicks off a best-effort respawn so the
+ * NEXT forward attempt will land on a fresh orchestrator-chat. This forward
+ * is dropped (caller logs the miss).
+ */
+export async function findLiveOrchestratorChatSession(
+  sessions: Map<string, SessionEntry>,
+): Promise<SessionEntry | null> {
+  const entry = findOrchestratorChatSession(sessions)
+  if (!entry) return null
+  const alive = await isPortAlive(entry.port)
+  if (alive) return entry
+  console.error(
+    `[orchestrator] orchestrator-chat port ${entry.port} dead — evicting ${entry.sessionId.slice(0, 8)} and respawning`,
+  )
+  entry.status = 'ended'
+  saveRegistry(sessions)
+  // Best-effort respawn. Idempotent (no-op if a tmux session already exists),
+  // returns quickly. The NEW session registers via the call-home hook, which
+  // creates a fresh entry (or updates the existing one when port=0).
+  try {
+    maybeSpawnOrchestratorChat()
+  } catch (err) {
+    console.error(`[orchestrator] respawn after zombie eviction failed: ${err}`)
   }
   return null
 }
@@ -1109,7 +1165,7 @@ export async function forwardToOrchestratorChat(
   sessions: Map<string, SessionEntry>,
   event: InboundEvent,
 ): Promise<void> {
-  const target = findOrchestratorChatSession(sessions)
+  const target = await findLiveOrchestratorChatSession(sessions)
   if (!target?.webhookUrl || !target.webhookKey) return
 
   const envelope = {
@@ -1171,7 +1227,7 @@ export async function forwardSessionStopToOrchestratorChat(
   payload: CallHomePayload,
   eventType: 'Stop' | 'TaskCompleted' | 'NeedsHumanInput',
 ): Promise<void> {
-  const target = findOrchestratorChatSession(sessions)
+  const target = await findLiveOrchestratorChatSession(sessions)
   if (!target?.webhookUrl || !target.webhookKey) return
 
   // Don't forward orchestrator-chat's OWN Stop events back to itself.
