@@ -1120,30 +1120,66 @@ export function findOrchestratorChatSession(
 }
 
 /**
- * Like findOrchestratorChatSession but TCP-probes the port and evicts the
- * entry (status → 'ended', persisted) when the port is dead — guards against
- * zombie registry entries left behind by externally-killed tmux sessions
- * (Marra ctrl-c'd the panel, OS reboot, etc) that never sent SessionEnd.
+ * Find ALL registered, non-ended orchestrator-chat sessions in the registry.
+ * Returns [] when no entry has `role: 'orchestrator-chat'` yet.
  *
- * Side effect: when eviction happens, kicks off a best-effort respawn so the
- * NEXT forward attempt will land on a fresh orchestrator-chat. This forward
- * is dropped (caller logs the miss).
+ * Multiple entries can co-exist legitimately (parallel respawn races leave
+ * stale + fresh side-by-side until the watchdog or eviction prunes the
+ * stale one). findLiveOrchestratorChatSession iterates this list.
+ */
+export function findAllOrchestratorChatSessions(
+  sessions: Map<string, SessionEntry>,
+): SessionEntry[] {
+  const matches: SessionEntry[] = []
+  for (const entry of sessions.values()) {
+    if (entry.role === 'orchestrator-chat' && entry.status !== 'ended') {
+      matches.push(entry)
+    }
+  }
+  return matches
+}
+
+/**
+ * Like findAllOrchestratorChatSessions but TCP-probes each entry's port and
+ * returns the first alive one. Evicts dead entries along the way (status →
+ * 'ended', persisted) — guards against zombie registry entries left behind
+ * by externally-killed tmux sessions (Marra ctrl-c'd the panel, OS reboot,
+ * etc) that never sent SessionEnd.
+ *
+ * Side effect: when ALL entries are dead, kicks off a best-effort respawn so
+ * the NEXT forward attempt will land on a fresh orchestrator-chat. The
+ * current forward is dropped (caller logs the miss).
+ *
+ * API-63: previously this returned null after evicting the FIRST dead entry,
+ * even when a fresh live entry existed in the registry — silently dropped
+ * forwards every time the daemon left a stale entry behind.
  */
 export async function findLiveOrchestratorChatSession(
   sessions: Map<string, SessionEntry>,
 ): Promise<SessionEntry | null> {
-  const entry = findOrchestratorChatSession(sessions)
-  if (!entry) return null
-  const alive = await isPortAlive(entry.port)
-  if (alive) return entry
+  const entries = findAllOrchestratorChatSessions(sessions)
+  if (entries.length === 0) return null
+
+  let evicted = 0
+  for (const entry of entries) {
+    const alive = await isPortAlive(entry.port)
+    if (alive) {
+      if (evicted > 0) saveRegistry(sessions)
+      return entry
+    }
+    console.error(
+      `[orchestrator] orchestrator-chat port ${entry.port} dead — evicting ${entry.sessionId.slice(0, 8)}`,
+    )
+    entry.status = 'ended'
+    evicted++
+  }
+
+  // All entries dead — persist evictions, then kick respawn so the NEXT
+  // forward attempt has a fresh target.
+  if (evicted > 0) saveRegistry(sessions)
   console.error(
-    `[orchestrator] orchestrator-chat port ${entry.port} dead — evicting ${entry.sessionId.slice(0, 8)} and respawning`,
+    `[orchestrator] no live orchestrator-chat after probing ${entries.length} entr${entries.length === 1 ? 'y' : 'ies'} — respawning`,
   )
-  entry.status = 'ended'
-  saveRegistry(sessions)
-  // Best-effort respawn. Idempotent (no-op if a tmux session already exists),
-  // returns quickly. The NEW session registers via the call-home hook, which
-  // creates a fresh entry (or updates the existing one when port=0).
   try {
     maybeSpawnOrchestratorChat()
   } catch (err) {
@@ -1416,9 +1452,17 @@ export function maybeSpawnOrchestratorChat(opts?: {
   // Use `tmux -e KEY=VAL new-session` so CLAUDE_SESSION_ROLE actually lands in
   // the spawned claude's environment (env-prefix-on-cmd is interpreted by the
   // shell tmux exec'd; doesn't propagate to the child binary on macOS).
+  //
+  // API-63: pass the orchestrator-chat prompt template into the spawned
+  // claude via --append-system-prompt-file. The file was just written to
+  // ORCHESTRATOR_CHAT_PROMPT_FILE above (or already exists from a prior
+  // boot). Without this flag, the spawned session received forwards but
+  // had no instructions on how to react — claudinho stayed silent instead
+  // of replying via claude-channels telegram send.
   const cmd =
     `${JSON.stringify(claudeBin)} ` +
-    `--dangerously-skip-permissions --dangerously-load-development-channels server:session-webhook`
+    `--dangerously-skip-permissions --dangerously-load-development-channels server:session-webhook ` +
+    `--append-system-prompt-file ${JSON.stringify(ORCHESTRATOR_CHAT_PROMPT_FILE)}`
 
   try {
     // Critical: UNSET TELEGRAM_BOT_TOKEN (and Slack equivalents) on the
@@ -1450,8 +1494,10 @@ export function maybeSpawnOrchestratorChat(opts?: {
     // Auto-dismiss any startup prompts. Two prompts can appear at boot:
     //   1. The dev-channels WARNING dialog (always — we pass
     //      --dangerously-load-development-channels). It has TWO options
-    //      (1. "I am using this for local development", 2. "Exit") and
-    //      requires explicit "1" + Enter — bare Enter does NOT advance it.
+    //      (1. "I am using this for local development", 2. "Exit") with
+    //      option 1 highlighted by default — bare Enter selects it.
+    //      (API-63: previously sent "1 Enter", but Claude rendered "1"
+    //      as text into the prompt box instead of selecting the option.)
     //   2. The trust-folder dialog (only when cwd is not yet trusted).
     //      It has ONE default-confirm option, so bare Enter dismisses it.
     //
@@ -1461,7 +1507,7 @@ export function maybeSpawnOrchestratorChat(opts?: {
     // pane on some tmux versions.
     //
     // Both `seenDevChannels` and `seenTrustFolder` latch once handled so
-    // we don't spam the dialog with extra "1" keystrokes after it's gone.
+    // we don't spam the dialog with extra Enter keystrokes after it's gone.
     const target = `${JSON.stringify(ORCHESTRATOR_CHAT_TMUX_SESSION + ':0.0')}`
     let seenDevChannels = false
     let seenTrustFolder = false
@@ -1483,10 +1529,14 @@ export function maybeSpawnOrchestratorChat(opts?: {
       }
       if (!seenDevChannels && /load(ing)? development channel/i.test(pane)) {
         try {
-          // "1" selects option 1, Enter confirms.
-          execSync(`tmux send-keys -t ${target} 1 Enter`, { stdio: 'ignore' })
+          // Dev-channels dialog highlights option 1 by default — bare Enter
+          // confirms it. Sending "1 Enter" would type "1" into the prompt
+          // box (Claude treats single-char keystrokes as text input when no
+          // dialog is in modal mode). Verified live 2026-04-26: bare Enter
+          // dismisses, "1 Enter" does not. (API-63)
+          execSync(`tmux send-keys -t ${target} Enter`, { stdio: 'ignore' })
           seenDevChannels = true
-          console.error('[orchestrator] orchestrator-chat: dismissed dev-channels prompt (sent "1 Enter")')
+          console.error('[orchestrator] orchestrator-chat: dismissed dev-channels prompt (sent "Enter")')
         } catch {
           /* best-effort */
         }
