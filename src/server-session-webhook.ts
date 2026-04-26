@@ -71,10 +71,25 @@ writeFileSync(
 console.error(`[session-webhook] Assigned port: ${assignedPort}, discovery: ${discoveryDir}/${ppid}.json`)
 console.error(`WEBHOOK_KEY_PATH=${keyPath}`)
 
-channel.start().catch((err) => {
+// IMPORTANT — await channel.start() at top level so the HTTP port is bound
+// AND the discovery file is written BEFORE the script body finishes.
+//
+// Why: ResilientChannel.start() registers `process.stdin.on('end', handleDisconnect)`
+// AFTER `await transport.start()` resolves. If channel.start() is fire-and-forget,
+// the script body completes synchronously and the event loop is free to drain.
+// When Claude Code spawns this server detached (tmux, etc.) and immediately
+// closes stdin, the stdio transport sees EOF and the bun process can exit as a
+// zombie BEFORE transport.start() binds the port — leaving an orphan
+// session-webhook-* dir with state.json + runs/ but no `key` file or listener.
+//
+// Top-level await blocks the script body until start() resolves, guaranteeing
+// the port is bound + listening when (or before) the parent disconnect fires.
+try {
+  await channel.start()
+} catch (err) {
   console.error(`Fatal: ${err}`)
   process.exit(1)
-})
+}
 
 // Cleanup discovery file + key file on exit
 const discoveryFile = join(discoveryDir, `${ppid}.json`)
