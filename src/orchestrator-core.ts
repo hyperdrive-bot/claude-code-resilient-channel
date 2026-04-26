@@ -1356,26 +1356,60 @@ export function maybeSpawnOrchestratorChat(opts?: {
       console.error(`[orchestrator] tmux spawn output: ${out.toString().trim()}`)
     }
 
-    // Auto-dismiss any startup prompts. Two Enters across ~6s covers both
-    // trust-folder and dev-channels confirmations regardless of order.
-    setTimeout(() => {
-      try {
-        execSync(`tmux send-keys -t ${JSON.stringify(ORCHESTRATOR_CHAT_TMUX_SESSION)} Enter`, {
-          stdio: 'ignore',
-        })
-      } catch {
-        /* best-effort */
+    // Auto-dismiss any startup prompts. Two prompts can appear at boot:
+    //   1. The dev-channels WARNING dialog (always — we pass
+    //      --dangerously-load-development-channels). It has TWO options
+    //      (1. "I am using this for local development", 2. "Exit") and
+    //      requires explicit "1" + Enter — bare Enter does NOT advance it.
+    //   2. The trust-folder dialog (only when cwd is not yet trusted).
+    //      It has ONE default-confirm option, so bare Enter dismisses it.
+    //
+    // Strategy: poll `tmux capture-pane` for ~10s, look for prompt text,
+    // dispatch the correct keystrokes. Targeting uses :0.0 (window:pane)
+    // for reliability — bare session-name targeting can land in a detached
+    // pane on some tmux versions.
+    //
+    // Both `seenDevChannels` and `seenTrustFolder` latch once handled so
+    // we don't spam the dialog with extra "1" keystrokes after it's gone.
+    const target = `${JSON.stringify(ORCHESTRATOR_CHAT_TMUX_SESSION + ':0.0')}`
+    let seenDevChannels = false
+    let seenTrustFolder = false
+    let pollAttempts = 0
+    const maxPollAttempts = 20 // ~10s at 500ms cadence
+    const pollPromptInterval = setInterval(() => {
+      pollAttempts++
+      if (pollAttempts > maxPollAttempts || (seenDevChannels && seenTrustFolder)) {
+        clearInterval(pollPromptInterval)
+        return
       }
-    }, 3_000)
-    setTimeout(() => {
+      let pane = ''
       try {
-        execSync(`tmux send-keys -t ${JSON.stringify(ORCHESTRATOR_CHAT_TMUX_SESSION)} Enter`, {
-          stdio: 'ignore',
-        })
+        pane = execSync(`tmux capture-pane -p -t ${target}`, {
+          stdio: ['ignore', 'pipe', 'ignore'],
+        }).toString()
       } catch {
-        /* best-effort */
+        return
       }
-    }, 6_000)
+      if (!seenDevChannels && /load(ing)? development channel/i.test(pane)) {
+        try {
+          // "1" selects option 1, Enter confirms.
+          execSync(`tmux send-keys -t ${target} 1 Enter`, { stdio: 'ignore' })
+          seenDevChannels = true
+          console.error('[orchestrator] orchestrator-chat: dismissed dev-channels prompt (sent "1 Enter")')
+        } catch {
+          /* best-effort */
+        }
+      } else if (!seenTrustFolder && /trust the files in this folder/i.test(pane)) {
+        try {
+          // Trust-folder dialog has a single default-confirm option.
+          execSync(`tmux send-keys -t ${target} Enter`, { stdio: 'ignore' })
+          seenTrustFolder = true
+          console.error('[orchestrator] orchestrator-chat: dismissed trust-folder prompt (sent "Enter")')
+        } catch {
+          /* best-effort */
+        }
+      }
+    }, 500)
 
     console.error(
       `[orchestrator] orchestrator-chat spawned in tmux session "${ORCHESTRATOR_CHAT_TMUX_SESSION}" — attach via: tmux attach -t ${ORCHESTRATOR_CHAT_TMUX_SESSION}`,
