@@ -412,6 +412,8 @@ export function processCallHome(
           existing.name = payload.name
         }
         saveRegistry(sessions)
+        // API-54 — forward to orchestrator-chat for aggregation/decision
+        void forwardSessionStopToOrchestratorChat(sessions, payload, 'Stop')
         return `[SESSION IDLE] ${existing.name} (${payload.sessionId.slice(0, 8)}) — ${payload.summary || 'no summary'}`
       }
       const late: SessionEntry = {
@@ -428,7 +430,28 @@ export function processCallHome(
       }
       sessions.set(payload.sessionId, late)
       saveRegistry(sessions)
+      void forwardSessionStopToOrchestratorChat(sessions, payload, 'Stop')
       return `[SESSION IDLE] ${payload.sessionId.slice(0, 8)} (late registration) — ${payload.summary || 'no summary'}`
+    }
+
+    case 'TaskCompleted': {
+      // API-54 — sessão sinalizou que terminou + aguardando próxima instrução.
+      // Sempre forward (sem heurística aqui — orchestrator-chat decide).
+      const existing = sessions.get(payload.sessionId)
+      if (existing) {
+        existing.status = 'idle'
+        existing.lastSummary = payload.summary
+          ? `✅ DONE: ${payload.summary}`
+          : '✅ DONE'
+        existing.lastUpdateAt = now
+        if (payload.name && payload.name !== 'unknown' && payload.name !== '') {
+          existing.name = payload.name
+        }
+        saveRegistry(sessions)
+      }
+      void forwardSessionStopToOrchestratorChat(sessions, payload, 'TaskCompleted')
+      const sessionName = existing?.name || payload.name || payload.sessionId.slice(0, 8)
+      return `[✅ TASK DONE] ${sessionName} (${payload.sessionId.slice(0, 8)}) — ${payload.summary || 'awaiting next'}`
     }
 
     case 'NeedsHumanInput': {
@@ -442,6 +465,9 @@ export function processCallHome(
         }
         saveRegistry(sessions)
       }
+      // API-54 — forward to orchestrator-chat (already was forwarded via inbox
+      // for Telegram inbound; now also explicit forward as session-stop event).
+      void forwardSessionStopToOrchestratorChat(sessions, payload, 'NeedsHumanInput')
       const sessionName = waiting?.name || payload.name || payload.sessionId.slice(0, 8)
       const question = payload.question || payload.summary || 'No details provided'
       const options = payload.options?.length
@@ -1091,6 +1117,96 @@ export async function forwardToOrchestratorChat(
     }
   } catch (err) {
     console.error(`[orchestrator] orchestrator-chat forward failed: ${err}`)
+  }
+}
+
+/**
+ * API-54 — Forward a Stop / TaskCompleted / NeedsHumanInput event to the
+ * orchestrator-chat session. orchestrator-chat aggregates these (heuristic
+ * lives in its prompt.md) and decides whether to surface to the human via
+ * Telegram or silence.
+ *
+ * Envelope shape (NEW type, schema additionin claude-channels): `session-stop`
+ * with payload describing what happened in the source session.
+ *
+ * Best-effort. Errors logged, never thrown.
+ */
+export async function forwardSessionStopToOrchestratorChat(
+  sessions: Map<string, SessionEntry>,
+  payload: CallHomePayload,
+  eventType: 'Stop' | 'TaskCompleted' | 'NeedsHumanInput',
+): Promise<void> {
+  const target = findOrchestratorChatSession(sessions)
+  if (!target?.webhookUrl || !target.webhookKey) return
+
+  // Don't forward orchestrator-chat's OWN Stop events back to itself.
+  if (payload.sessionId === target.sessionId) return
+
+  const sourceSession = sessions.get(payload.sessionId)
+  const envelope = {
+    id: randomUUID(),
+    from: 'orchestrator',
+    to: target.sessionId,
+    type: 'session-stop' as const,
+    timestamp: payload.timestamp || new Date().toISOString(),
+    payload: {
+      eventType,
+      sessionId: payload.sessionId,
+      name: payload.name || sourceSession?.name || 'unknown',
+      cwd: payload.cwd || sourceSession?.cwd || '',
+      summary: payload.summary || '',
+      question: payload.question || '',
+      options: payload.options || [],
+    },
+  }
+
+  const body = JSON.stringify(envelope)
+  const sig = signBody(target.webhookKey, body)
+
+  try {
+    const res = await fetch(target.webhookUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-sender-id': 'orchestrator',
+        'x-chat-id': 'orchestrator-chat',
+        'x-sender-sig': sig,
+      },
+      body,
+      signal: AbortSignal.timeout(5_000),
+    })
+    if (!res.ok) {
+      console.error(
+        `[orchestrator] session-stop forward → ${target.webhookUrl} HTTP ${res.status}`,
+      )
+    }
+    // API-55 — also append to recent-stops.jsonl ring buffer (last 100)
+    appendRecentStop(envelope.payload)
+  } catch (err) {
+    console.error(`[orchestrator] session-stop forward failed: ${err}`)
+  }
+}
+
+const RECENT_STOPS_PATH = join(REGISTRY_DIR, 'recent-stops.jsonl')
+const RECENT_STOPS_MAX = 100
+
+function appendRecentStop(payload: Record<string, unknown>): void {
+  try {
+    mkdirSync(REGISTRY_DIR, { recursive: true })
+    const line = JSON.stringify({ ts: new Date().toISOString(), ...payload }) + '\n'
+    appendFileSync(RECENT_STOPS_PATH, line, { flag: 'a', mode: 0o644 })
+
+    // Cap to last RECENT_STOPS_MAX lines (best-effort, swallow errors)
+    try {
+      const all = readFileSync(RECENT_STOPS_PATH, 'utf-8').split('\n').filter(Boolean)
+      if (all.length > RECENT_STOPS_MAX) {
+        writeFileSync(RECENT_STOPS_PATH, all.slice(-RECENT_STOPS_MAX).join('\n') + '\n')
+      }
+    } catch {
+      /* swallow */
+    }
+  } catch {
+    /* logging never breaks the flow */
   }
 }
 
