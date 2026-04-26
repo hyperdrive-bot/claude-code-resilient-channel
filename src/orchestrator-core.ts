@@ -1214,8 +1214,24 @@ export function maybeSpawnOrchestratorChat(opts?: {
     `--dangerously-skip-permissions --dangerously-load-development-channels server:session-webhook`
 
   try {
+    // Critical: UNSET TELEGRAM_BOT_TOKEN (and Slack equivalents) on the
+    // spawned session. The daemon's wrapper sources ~/.claude/channels/
+    // orchestrator/.env which exports these tokens for the daemon's own
+    // outbound transports — but if they leak into the orchestrator-chat
+    // claude session, the user's `claude-plugins-official/telegram` plugin
+    // (auto-loaded by claude on every session) reads `process.env.TELEGRAM_BOT_TOKEN`
+    // and starts a SECOND poller against the SAME bot, racing the daemon
+    // for getUpdates and producing 409 Conflict errors. tmux's `-e KEY=`
+    // (with empty value) is the documented way to clear a var on the
+    // spawned session.
     const out = execSync(
-      `tmux new-session -d -e CLAUDE_SESSION_ROLE=orchestrator-chat ` +
+      `tmux new-session -d ` +
+        `-e CLAUDE_SESSION_ROLE=orchestrator-chat ` +
+        `-e TELEGRAM_BOT_TOKEN= ` +
+        `-e TELEGRAM_DEFAULT_CHAT_ID= ` +
+        `-e SLACK_BOT_TOKEN= ` +
+        `-e SLACK_APP_TOKEN= ` +
+        `-e SLACK_DEFAULT_CHANNEL= ` +
         `-s ${JSON.stringify(ORCHESTRATOR_CHAT_TMUX_SESSION)} ` +
         `-c ${JSON.stringify(cwd)} ${JSON.stringify(cmd)} 2>&1`,
       { stdio: ['ignore', 'pipe', 'pipe'] },
