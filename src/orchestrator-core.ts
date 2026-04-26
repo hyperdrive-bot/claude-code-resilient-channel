@@ -929,6 +929,41 @@ export function createOrchestratorWebhookHandler(
       return new Response('POST only', { status: 405 })
     }
 
+    // API-61 — `/admin/reload` endpoint. Forces the daemon to re-read
+    // registry.json from disk and replace the in-memory session map.
+    // External editors (watchdog, manual JSON injection) need this because
+    // the daemon caches the registry once at boot and never re-reads.
+    //
+    // Auth: x-admin-key header matched against ORCH_ADMIN_KEY env var.
+    // If the env var is unset, the endpoint is DISABLED (returns 403).
+    // This is safer than auto-generating a default key. Checked here
+    // BEFORE HMAC + body parsing because admin reloads have no body and
+    // use a separate, simpler auth mechanism than the call-home HMAC flow.
+    //
+    // TODO(API-61 follow-up): saveRegistry() uses a plain writeFileSync
+    // (orchestrator-core.ts:237) which is not atomic. There's a small race
+    // window where /admin/reload could observe a partial JSON write and
+    // fall through to the empty-Map fallback. Harden saveRegistry() with
+    // a temp+rename pattern in a separate ticket.
+    const adminUrl = new URL(req.url)
+    if (adminUrl.pathname === '/admin/reload') {
+      const expectedKey = process.env.ORCH_ADMIN_KEY
+      const providedKey = req.headers.get('x-admin-key')
+      if (!expectedKey || providedKey !== expectedKey) {
+        return new Response(JSON.stringify({ error: 'forbidden' }), {
+          status: 403,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      const fresh = loadRegistry()
+      opts.sessions.clear()
+      for (const [k, v] of fresh) opts.sessions.set(k, v)
+      return new Response(JSON.stringify({ reloaded: opts.sessions.size }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }
+
     const body = await req.text()
     if (!body.trim()) {
       return new Response('empty body', { status: 400 })
