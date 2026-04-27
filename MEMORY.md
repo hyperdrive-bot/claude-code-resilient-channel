@@ -41,8 +41,7 @@ External System → ChannelTransport (thin adapter) → ResilientChannel (self-h
 
 ### Bot
 
-- Bot: `@marraclaudecode_bot`
-- Token prefix (bot ID): `8783017110`
+- Bot: configured via `@BotFather`
 - Token env var: `TELEGRAM_BOT_TOKEN`
 
 ### User ID Gotcha
@@ -51,13 +50,11 @@ External System → ChannelTransport (thin adapter) → ResilientChannel (self-h
 - Message `@userinfobot` on Telegram, OR
 - Run the server with wrong ID and check stderr for `DENIED sender <your-real-id>`
 
-### Marcelo's Telegram user ID: `8795666605`
-
 ### Launch Command
 
 ```bash
-TELEGRAM_BOT_TOKEN=8783017110:AAFS-b5aZEl7iQgOXEXB1Fft58med7BfxdY \
-TELEGRAM_ALLOWED_IDS=8795666605 \
+TELEGRAM_BOT_TOKEN=<your-bot-token> \
+TELEGRAM_ALLOWED_IDS=<your-user-id> \
 claude --dangerously-skip-permissions --dangerously-load-development-channels server:resilient-telegram
 ```
 
@@ -65,17 +62,16 @@ claude --dangerously-skip-permissions --dangerously-load-development-channels se
 
 ### Bot
 
-- Bot: `@claude_code` in DevSquad workspace
-- Bot user ID: `U0AFMJJH484`
-- DM channel with Marcelo: `D0AFCS7RZC3`
+- Bot: configured per Slack workspace
+- Bot user ID + DM channel: discover via Slack API after install
 
 ### Tokens (shared with /slack skill)
 
 Set in `~/.zshrc` — NO tokens in `.mcp.json` or code:
 ```
-CLAUDE_CODE_SLACK_BOT_TOKEN   ← xoxb- (from ~/.finops/.slack-token)
-CLAUDE_CODE_SLACK_APP_TOKEN   ← xapp- (Socket Mode, connections:write)
-CLAUDE_CODE_SLACK_USER_ID     ← U72NB0VFH (Marcelo's Slack user ID)
+CLAUDE_CODE_SLACK_BOT_TOKEN   ← xoxb- token
+CLAUDE_CODE_SLACK_APP_TOKEN   ← xapp- token (Socket Mode, connections:write)
+CLAUDE_CODE_SLACK_USER_ID     ← Slack user ID of the human operator
 ```
 
 Token resolution order: `CLAUDE_CODE_SLACK_*` env → `SLACK_*` env
