@@ -1267,9 +1267,13 @@ export async function forwardSessionStopToOrchestratorChat(
   if (!target?.webhookUrl || !target.webhookKey) return
 
   // Don't forward orchestrator-chat's OWN Stop events back to itself.
+  // API-64: also skip if the source session has role='orchestrator-chat' —
+  // after a respawn the registry may have a stale entry with a different
+  // sessionId than the live orchestrator-chat, causing self-echo loops.
   if (payload.sessionId === target.sessionId) return
-
   const sourceSession = sessions.get(payload.sessionId)
+  if (sourceSession?.role === 'orchestrator-chat') return
+
   const envelope = {
     id: randomUUID(),
     from: 'orchestrator',
