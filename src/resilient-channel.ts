@@ -10,6 +10,8 @@
 
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
+import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'http'
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
@@ -90,10 +92,47 @@ export class ResilientChannel {
     const runDir = join(this.stateDir, 'runs', this.state.runId)
     mkdirSync(runDir, { recursive: true })
 
-    // Connect MCP over stdio
-    const transport = new StdioServerTransport()
-    await this.mcp.connect(transport)
-    this.connected = true
+    // Choose MCP transport: HTTP (when MCP_HTTP_PORT is set) or stdio (default).
+    const httpPortRaw = process.env.MCP_HTTP_PORT
+    if (httpPortRaw) {
+      const httpPort = Number(httpPortRaw)
+      const httpHost = process.env.MCP_HTTP_HOST || '127.0.0.1'
+      // Stateless mode: no session ID, no SSE — single shared MCP instance for any caller.
+      // sessionIdGenerator: undefined disables session tracking (per SDK docs).
+      const httpTransport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined })
+      await this.mcp.connect(httpTransport)
+      const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResponse) => {
+        this.log(`HTTP ${req.method} ${req.url}`)
+        if (!req.url?.startsWith('/mcp')) {
+          res.writeHead(404).end('not found')
+          return
+        }
+        try {
+          let body: unknown = undefined
+          if (req.method === 'POST') {
+            const chunks: Buffer[] = []
+            for await (const chunk of req) chunks.push(chunk as Buffer)
+            const raw = Buffer.concat(chunks).toString('utf-8')
+            body = raw ? JSON.parse(raw) : undefined
+          }
+          await httpTransport.handleRequest(req, res, body)
+        } catch (err) {
+          const detail = (err as Error)?.stack || (err as Error)?.message || JSON.stringify(err)
+          this.log(`HTTP ${req.method} ${req.url} error (headersSent=${res.headersSent}): ${detail}`)
+          if (!res.headersSent) res.writeHead(500).end(String(err))
+        }
+      })
+      await new Promise<void>((resolve) => httpServer.listen(httpPort, httpHost, () => resolve()))
+      this.connected = true
+      this.log(`MCP HTTP listening on http://${httpHost}:${httpPort}/mcp`)
+    } else {
+      const transport = new StdioServerTransport()
+      await this.mcp.connect(transport)
+      this.connected = true
+      // Handle stdio close — switch to buffering mode
+      process.stdin.on('end', () => this.handleDisconnect())
+      process.stdin.on('error', () => this.handleDisconnect())
+    }
 
     this.log(`Session #${this.state.sessionCount} started (run: ${this.state.runId})`)
 
@@ -107,10 +146,6 @@ export class ResilientChannel {
     // Start transport (polling, listening, etc.)
     await this.transport.start()
     this.log(`Transport "${this.transport.name}" started`)
-
-    // Handle stdio close — switch to buffering mode
-    process.stdin.on('end', () => this.handleDisconnect())
-    process.stdin.on('error', () => this.handleDisconnect())
   }
 
   // --- State Management (NemoClaw Pattern: Explicit Over Implicit) ---
@@ -180,7 +215,12 @@ export class ResilientChannel {
 
     this.seq++
 
-    if (this.connected) {
+    // MCP_POLL_MODE: HTTP MCP can't push notifications/claude/channel
+    // (Claude only does POST, no SSE GET). Always buffer to pendingEvents
+    // so an external consumer can drain via the fetch_pending tool.
+    const pollMode = process.env.MCP_POLL_MODE === 'true'
+
+    if (this.connected && !pollMode) {
       // Stream to Claude
       await this.emitEvent(event, this.seq, false)
       this.state.lastEventId = `evt-${this.seq}`
@@ -188,7 +228,7 @@ export class ResilientChannel {
       this.appendAuditLog(event, this.seq)
       this.saveState()
     } else {
-      // Buffer during disconnect
+      // Buffer (disconnected, or poll-mode)
       this.bufferEvent(event, this.seq)
     }
   }
@@ -258,6 +298,13 @@ export class ResilientChannel {
   private async replayPendingEvents(): Promise<void> {
     const pending = this.state.pendingEvents
     if (pending.length === 0 && !this.state.contextSummary) {
+      return
+    }
+
+    // Poll mode: events are drained by an external consumer via fetch_pending.
+    // Don't replay (would clear the buffer) — let pending events persist.
+    if (process.env.MCP_POLL_MODE === 'true') {
+      this.log(`Poll mode: preserving ${pending.length} pending events for fetch_pending consumer`)
       return
     }
 
@@ -378,6 +425,19 @@ export class ResilientChannel {
         },
       },
       {
+        name: 'fetch_pending',
+        description: 'Drain and acknowledge buffered inbound events. Returns events as JSON and clears the buffer. Use this for HTTP/poll-mode consumers that cannot receive notifications/claude/channel pushes.',
+        inputSchema: {
+          type: 'object' as const,
+          properties: {
+            max: {
+              type: 'number',
+              description: 'Maximum events to return (default 50)',
+            },
+          },
+        },
+      },
+      {
         name: 'update_context',
         description: 'Save a context summary that persists across session restarts. Call this before complex tasks or at natural stopping points.',
         inputSchema: {
@@ -405,6 +465,18 @@ export class ResilientChannel {
         }
         await this.transport.send(destination, text)
         return { content: [{ type: 'text' as const, text: 'sent' }] }
+      }
+
+      if (name === 'fetch_pending') {
+        const max = ((args as { max?: number } | undefined)?.max) ?? 50
+        const drained = this.state.pendingEvents.slice(0, max)
+        this.state.pendingEvents = this.state.pendingEvents.slice(drained.length)
+        if (drained.length > 0) {
+          this.state.lastEventId = `evt-${drained[drained.length - 1].seq}`
+          this.state.lastProcessedAt = new Date().toISOString()
+          this.saveState()
+        }
+        return { content: [{ type: 'text' as const, text: JSON.stringify({ count: drained.length, events: drained }) }] }
       }
 
       if (name === 'update_context') {
