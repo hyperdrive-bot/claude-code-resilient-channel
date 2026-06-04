@@ -97,29 +97,35 @@ export class ResilientChannel {
     if (httpPortRaw) {
       const httpPort = Number(httpPortRaw)
       const httpHost = process.env.MCP_HTTP_HOST || '127.0.0.1'
-      // Stateless mode: no session ID, no SSE — single shared MCP instance for any caller.
-      // sessionIdGenerator: undefined disables session tracking (per SDK docs).
-      const httpTransport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined })
-      await this.mcp.connect(httpTransport)
+      // Plain JSON-RPC handler — bypass the SDK's transport (which forbids
+      // simultaneous connects and bleeds state in stateless mode). We only
+      // need POST request/response; SSE server-push isn't used by HTTP MCP
+      // clients in practice.
       const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResponse) => {
         this.log(`HTTP ${req.method} ${req.url}`)
         if (!req.url?.startsWith('/mcp')) {
           res.writeHead(404).end('not found')
           return
         }
+        if (req.method !== 'POST') {
+          res.writeHead(405).end('method not allowed')
+          return
+        }
         try {
-          let body: unknown = undefined
-          if (req.method === 'POST') {
-            const chunks: Buffer[] = []
-            for await (const chunk of req) chunks.push(chunk as Buffer)
-            const raw = Buffer.concat(chunks).toString('utf-8')
-            body = raw ? JSON.parse(raw) : undefined
-          }
-          await httpTransport.handleRequest(req, res, body)
+          const chunks: Buffer[] = []
+          for await (const chunk of req) chunks.push(chunk as Buffer)
+          const raw = Buffer.concat(chunks).toString('utf-8')
+          const rpc = JSON.parse(raw) as { jsonrpc: string; id: number | string | null; method: string; params?: any }
+          const result = await this.dispatchRpc(rpc.method, rpc.params ?? {})
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result }))
         } catch (err) {
           const detail = (err as Error)?.stack || (err as Error)?.message || JSON.stringify(err)
-          this.log(`HTTP ${req.method} ${req.url} error (headersSent=${res.headersSent}): ${detail}`)
-          if (!res.headersSent) res.writeHead(500).end(String(err))
+          this.log(`HTTP POST /mcp error: ${detail}`)
+          if (!res.headersSent) {
+            res.writeHead(200, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32603, message: String(err) } }))
+          }
         }
       })
       await new Promise<void>((resolve) => httpServer.listen(httpPort, httpHost, () => resolve()))
@@ -146,6 +152,83 @@ export class ResilientChannel {
     // Start transport (polling, listening, etc.)
     await this.transport.start()
     this.log(`Transport "${this.transport.name}" started`)
+  }
+
+  // --- Plain JSON-RPC dispatcher (HTTP poll mode) ---
+
+  private async dispatchRpc(method: string, params: any): Promise<any> {
+    if (method === 'initialize') {
+      return {
+        protocolVersion: '2024-11-05',
+        capabilities: { experimental: { 'claude/channel': {} }, tools: {} },
+        serverInfo: { name: this.name, version: '0.1.0' },
+      }
+    }
+    if (method === 'tools/list') {
+      return {
+        tools: [
+          {
+            name: 'reply',
+            description: 'Send a reply back through the channel',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                destination: { type: 'string', description: 'Routing destination (chat_id, etc.)' },
+                text: { type: 'string', description: 'Message to send' },
+              },
+              required: ['destination', 'text'],
+            },
+          },
+          {
+            name: 'fetch_pending',
+            description: 'Drain and acknowledge buffered inbound events',
+            inputSchema: {
+              type: 'object',
+              properties: { max: { type: 'number', description: 'Max events to return (default 50)' } },
+            },
+          },
+          {
+            name: 'update_context',
+            description: 'Save a context summary that persists across session restarts',
+            inputSchema: {
+              type: 'object',
+              properties: { summary: { type: 'string', description: '1-2 sentence summary' } },
+              required: ['summary'],
+            },
+          },
+        ],
+      }
+    }
+    if (method === 'tools/call') {
+      const { name, arguments: args } = params as { name: string; arguments?: any }
+      if (name === 'reply') {
+        const { destination, text } = args as { destination: string; text: string }
+        if (!this.transport.send) {
+          return { content: [{ type: 'text', text: 'error: transport is one-way, no send available' }] }
+        }
+        await this.transport.send(destination, text)
+        return { content: [{ type: 'text', text: 'sent' }] }
+      }
+      if (name === 'fetch_pending') {
+        const max = (args?.max as number | undefined) ?? 50
+        const drained = this.state.pendingEvents.slice(0, max)
+        this.state.pendingEvents = this.state.pendingEvents.slice(drained.length)
+        if (drained.length > 0) {
+          this.state.lastEventId = `evt-${drained[drained.length - 1].seq}`
+          this.state.lastProcessedAt = new Date().toISOString()
+          this.saveState()
+        }
+        return { content: [{ type: 'text', text: JSON.stringify({ count: drained.length, events: drained }) }] }
+      }
+      if (name === 'update_context') {
+        const { summary } = args as { summary: string }
+        this.state.contextSummary = summary
+        this.saveState()
+        return { content: [{ type: 'text', text: 'context saved' }] }
+      }
+      throw new Error(`unknown tool: ${name}`)
+    }
+    throw new Error(`unknown method: ${method}`)
   }
 
   // --- State Management (NemoClaw Pattern: Explicit Over Implicit) ---
